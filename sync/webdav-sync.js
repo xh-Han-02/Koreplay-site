@@ -38,6 +38,16 @@
 
 const DEFAULT_INTERVAL_MS = 10_000;
 
+/**
+ * 同步范围（APK 设置页中供用户勾选）：
+ * - history  观影历史（看完的记录、评分等）
+ * - progress 播放进度（看到第几秒）
+ * - config   应用配置 / 全量数据（播放器设置、收藏、数据源配置等）
+ * 记录通过 record.scope 归入某一范围；用户关闭某范围后，该范围的记录
+ * 既不上传也不拉取，仅保留在本机。
+ */
+export const SYNC_SCOPES = ['history', 'progress', 'config'];
+
 export class WebDAVSyncError extends Error {
   constructor(code, message, cause) {
     super(message);
@@ -91,6 +101,7 @@ export class WebDAVSync {
     this.intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.syncOnChange = opts.syncOnChange ?? true;
     this.regressionThresholdSec = opts.regressionThresholdSec ?? 60;
+    this.enabledScopes = new Set(opts.enabledScopes || ['history', 'progress']);
     this.storage = opts.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
     this.storageKey = opts.storageKey || 'koreplay.sync.records';
     this.onLog = opts.onLog || (() => {});
@@ -121,13 +132,29 @@ export class WebDAVSync {
     if (deviceName !== undefined) this.deviceName = deviceName;
   }
 
+  /**
+   * 设置启用的同步范围（对应 APK 设置页的"同步内容"勾选）。
+   * 传入 SYNC_SCOPES 的子集，如 ['history', 'progress']。
+   * 关闭的范围不再上传/拉取；改动通常会减少上传内容，无需立即同步。
+   */
+  setScopes(scopes) {
+    const valid = (scopes || []).filter((s) => SYNC_SCOPES.includes(s));
+    this.enabledScopes = new Set(valid);
+    this.log(`同步范围已更新：${valid.length ? valid.join(' / ') : '（全部关闭，不会同步任何内容）'}`);
+  }
+
+  isScopeEnabled(scope) {
+    return this.enabledScopes.has(scope || 'history');
+  }
+
   // ---------------------------------------------------------- 记录操作（本地）
 
   /**
    * 写入/更新一条记录并标记本地为脏。
    * @param {string} key      记录键（如媒体 ID）
    * @param {object} data     记录数据；播放进度建议 { kind: 'progress', position: 秒, duration: 秒, ... }
-   * @param {object} [o]      { updatedAt?: ISO, force?: boolean }
+   * @param {object} [o]      { updatedAt?: ISO, force?: boolean, scope?: 'history'|'progress'|'config' }
+   *  - scope 决定该记录归属的同步范围，默认 'history'；
    *  - 播放进度默认带"回退保护"：新写入的进度若比本地已知进度倒退超过阈值，
    *    会拒绝写入并告警（force: true 可越过，用于用户主动回退/重看）。
    */
@@ -135,6 +162,7 @@ export class WebDAVSync {
     if (!key) throw new WebDAVSyncError('bad-key', '记录 key 不能为空');
     const prev = this.records[key];
     const updatedAt = o.updatedAt || nowISO();
+    const scope = o.scope || (data && data.kind === 'progress' ? 'progress' : 'history');
 
     // 进度回退保护（本地侧）：避免本设备用陈旧界面数据把已知的新进度改小
     if (
@@ -154,6 +182,7 @@ export class WebDAVSync {
       device_id: this.deviceId,
       device_name: this.deviceName,
       deleted: false,
+      scope,
       data,
     };
     this._dirty = true;
@@ -163,7 +192,7 @@ export class WebDAVSync {
     return true;
   }
 
-  /** 删除一条记录（生成墓碑，随下次同步传播） */
+  /** 删除一条记录（生成墓碑，随下次同步传播；沿用原记录的 scope） */
   remove(key) {
     const prev = this.records[key];
     this.records[key] = {
@@ -171,6 +200,7 @@ export class WebDAVSync {
       device_id: this.deviceId,
       device_name: this.deviceName,
       deleted: true,
+      scope: (prev && prev.scope) || 'history',
     };
     this._dirty = true;
     this._persist();
@@ -322,6 +352,8 @@ export class WebDAVSync {
     for (const key of Object.keys(remoteRecords)) {
       const r = remoteRecords[key];
       if (!r || !r.updated_at) continue;
+      // 用户关闭的范围：远端记录不拉取、不覆盖本地
+      if (!this.isScopeEnabled(r.scope)) continue;
       const l = this.records[key];
 
       if (!l) {
@@ -368,13 +400,19 @@ export class WebDAVSync {
   }
 
   _buildDoc() {
+    // 只上传用户勾选启用的同步范围
+    const records = {};
+    for (const [key, rec] of Object.entries(this.records)) {
+      if (this.isScopeEnabled(rec.scope)) records[key] = rec;
+    }
     return {
       app: 'koreplay-sync',
       schema: 1,
       device_id: this.deviceId,
       device_name: this.deviceName,
+      enabled_scopes: [...this.enabledScopes],
       updated_at: nowISO(),
-      records: this.records,
+      records,
     };
   }
 

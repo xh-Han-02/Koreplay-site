@@ -58,6 +58,7 @@
     .log .warn { color: #f0c674; }
     .log .error { color: #e06c75; }
     .hint { font-size: 12px; color: #8a8f99; }
+    .chk { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; margin-right: 14px; }
     .hint code { background: #f2f4f8; padding: 1px 5px; border-radius: 4px; }
   </style>
 </head>
@@ -90,6 +91,12 @@
       <button id="btn-stop">停止</button>
       <button id="btn-now">立即同步</button>
     </div>
+    <div class="row">
+      <label>同步内容</label>
+      <span class="chk"><input type="checkbox" id="scope-history" checked> 观影历史</span>
+      <span class="chk"><input type="checkbox" id="scope-progress" checked> 播放进度</span>
+      <span class="chk"><input type="checkbox" id="scope-config"> 应用配置（全量数据）</span>
+    </div>
     <p class="hint">
       提示：浏览器直连 WebDAV 可能被 CORS 拦截，坚果云等服务的 Web 端演示建议用支持 CORS 的服务，
       或在应用内（非浏览器环境）使用本模块 —— 那才是 Koreplay 的实际运行环境。
@@ -113,13 +120,19 @@
     <div class="row">
       <label>媒体 ID</label><input id="rec-key" placeholder="如 media-1001" style="max-width:160px">
       <label style="min-width:70px">进度(秒)</label><input id="rec-pos" type="number" min="0" placeholder="1200" style="max-width:110px">
-      <button class="primary" id="btn-save">保存进度（当前时间）</button>
-      <button id="btn-old">模拟旧进度（2 小时前写入）</button>
+      <label style="min-width:70px">记录类型</label>
+      <select id="rec-scope" style="padding:7px 10px; font-size:13px; border:1px solid #d4d8e0; border-radius:8px;">
+        <option value="history">观影历史</option>
+        <option value="progress" selected>播放进度</option>
+        <option value="config">应用配置</option>
+      </select>
+      <button class="primary" id="btn-save">保存（当前时间）</button>
+      <button id="btn-old">模拟旧记录（2 小时前）</button>
       <button id="btn-force">强制回退写入（force）</button>
     </div>
     <table>
-      <thead><tr><th>媒体 ID</th><th>进度</th><th>更新时间</th><th>来源设备</th><th>状态</th></tr></thead>
-      <tbody id="rec-body"><tr><td colspan="5" style="color:#999">暂无记录</td></tr></tbody>
+      <thead><tr><th>媒体 ID</th><th>内容</th><th>更新时间</th><th>来源设备</th><th>范围</th><th>状态</th></tr></thead>
+      <tbody id="rec-body"><tr><td colspan="6" style="color:#999">暂无记录</td></tr></tbody>
     </table>
     <p class="hint">
       冲突场景演示：开两个浏览器标签页，一个设备名叫「平板」，另一个叫「手机」。
@@ -172,6 +185,12 @@
       password: $('password').value,
       deviceName: $('devname').value.trim() || '演示设备',
     });
+    // 同步内容勾选 -> 模块范围开关
+    sync.setScopes([
+      ...($('scope-history').checked ? ['history'] : []),
+      ...($('scope-progress').checked ? ['progress'] : []),
+      ...($('scope-config').checked ? ['config'] : []),
+    ]);
     localStorage.setItem('koreplay.demo.url', $('url').value.trim());
     localStorage.setItem('koreplay.demo.user', $('username').value.trim());
     localStorage.setItem('koreplay.demo.dev', $('devname').value.trim());
@@ -182,14 +201,16 @@
     const recs = Object.entries(sync.getAllRecords());
     $('dirty').textContent = sync._dirty ? `${Object.keys(sync.records).length} 条待同步` : '无';
     const body = $('rec-body');
-    if (!recs.length) { body.innerHTML = '<tr><td colspan="5" style="color:#999">暂无记录</td></tr>'; return; }
+    if (!recs.length) { body.innerHTML = '<tr><td colspan="6" style="color:#999">暂无记录</td></tr>'; return; }
     body.innerHTML = '';
     for (const [key, r] of recs.sort((a, b) => b[1].updated_at.localeCompare(a[1].updated_at))) {
       const tr = document.createElement('tr');
-      const pos = r.deleted ? '—' : (r.data && r.data.position != null ? fmt(r.data.position) : JSON.stringify(r.data || {}));
-      tr.innerHTML = `<td>${esc(key)}</td><td>${esc(pos)}</td>
+      const pos = r.deleted ? '—' : (r.data && r.data.position != null ? fmt(r.data.position) : esc(JSON.stringify(r.data || {})));
+      const scopeName = { history: '观影历史', progress: '播放进度', config: '应用配置' }[r.scope] || r.scope || '观影历史';
+      tr.innerHTML = `<td>${esc(key)}</td><td>${pos}</td>
         <td>${new Date(r.updated_at).toLocaleString()}</td>
         <td>${esc(r.device_name || r.device_id || '未知')}</td>
+        <td><span class="tag">${esc(scopeName)}</span></td>
         <td>${r.deleted ? '<span class="tag tomb">已删除</span>' : '<span class="tag">有效</span>'}</td>`;
       body.appendChild(tr);
     }
@@ -206,23 +227,30 @@
   $('btn-stop').onclick = () => sync.stop();
   $('btn-now').onclick = () => { readConfig(); sync.syncNow({ reason: 'manual' }).catch(() => {}); };
 
+  // 按记录类型生成演示数据
+  function makeData(scope, pos) {
+    if (scope === 'progress') return { kind: 'progress', position: pos || 0 };
+    if (scope === 'config') return { kind: 'config', value: { player: { speed: 1.0, subtitle: 'zh' } } };
+    return { kind: 'history', watched: true, watchedAt: new Date().toISOString() };
+  }
+
   $('btn-save').onclick = () => {
-    const key = $('rec-key').value.trim(), pos = Number($('rec-pos').value);
-    if (!key || !(pos >= 0)) return alert('请填写媒体 ID 和进度');
-    sync.upsert(key, { kind: 'progress', position: pos, device: navigator.userAgent.slice(0, 40) });
+    const key = $('rec-key').value.trim(), scope = $('rec-scope').value, pos = Number($('rec-pos').value);
+    if (!key) return alert('请填写媒体 ID');
+    sync.upsert(key, makeData(scope, pos), { scope });
     renderRecords();
   };
   $('btn-old').onclick = () => {
-    const key = $('rec-key').value.trim(), pos = Number($('rec-pos').value);
-    if (!key || !(pos >= 0)) return alert('请填写媒体 ID 和进度');
-    // 模拟"设备上残留的 2 小时前的旧进度"
-    sync.upsert(key, { kind: 'progress', position: pos }, { updatedAt: new Date(Date.now() - 2 * 3600e3).toISOString() });
+    const key = $('rec-key').value.trim(), scope = $('rec-scope').value, pos = Number($('rec-pos').value);
+    if (!key) return alert('请填写媒体 ID');
+    // 模拟"设备上残留的 2 小时前的旧记录"
+    sync.upsert(key, makeData(scope, pos), { scope, updatedAt: new Date(Date.now() - 2 * 3600e3).toISOString() });
     renderRecords();
   };
   $('btn-force').onclick = () => {
-    const key = $('rec-key').value.trim(), pos = Number($('rec-pos').value);
-    if (!key || !(pos >= 0)) return alert('请填写媒体 ID 和进度');
-    sync.upsert(key, { kind: 'progress', position: pos }, { force: true });
+    const key = $('rec-key').value.trim(), scope = $('rec-scope').value, pos = Number($('rec-pos').value);
+    if (!key) return alert('请填写媒体 ID');
+    sync.upsert(key, makeData(scope, pos), { scope, force: true });
     renderRecords();
   };
 
